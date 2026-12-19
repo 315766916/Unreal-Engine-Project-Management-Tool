@@ -1,0 +1,25 @@
+# 隐私 / 运行时数据（绝不入库：含本机盘符路径、工程路径、上次扫描快照）
+UEMBox/config.json
+UEMBox/cache.json
+UEMBox/lastscan.json
+UEMBox/covers/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 打包产物与发布包（通过 GitHub Releases 分发，不入库）
+dist/
+build/
+*.spec
+*.zip
+
+# 运行环境（用户自行 install.bat 安装，不入库）
+Engine/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+.DS_Store
