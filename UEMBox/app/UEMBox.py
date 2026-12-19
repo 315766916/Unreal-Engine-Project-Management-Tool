@@ -18,7 +18,7 @@ import time
 import winreg
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QRectF, QThread, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QRectF, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap, QPen, QBrush
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -29,30 +29,65 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "虚幻项目管理器"        # 名称可配置：实际显示名以 config.json 的 title 为准
-APP_DIR = Path(__file__).resolve().parent   # 代码所在目录: app\
-BOX_ROOT = APP_DIR.parent                   # 盒子根目录: 数据文件(config/covers/cache)都在这
+if getattr(sys, "frozen", False):
+    # 打包成 exe 后（--onedir）：数据目录 = exe 所在目录。
+    # 用户把整个文件夹放任意位置，config.json / cache.json / covers/ 就生成在其旁边。
+    APP_DIR = Path(sys.executable).resolve().parent
+    BOX_ROOT = APP_DIR
+    _MEI = Path(getattr(sys, "_MEIPASS", str(APP_DIR)))
+else:
+    APP_DIR = Path(__file__).resolve().parent   # 代码所在目录: app\
+    BOX_ROOT = APP_DIR.parent                   # 盒子根目录: 数据文件(config/covers/cache)都在这
+    _MEI = BOX_ROOT
+
 CONFIG_PATH = BOX_ROOT / "config.json"
 COVER_DIR = BOX_ROOT / "covers"
-DEFAULT_THUMB_PATH = BOX_ROOT / "DefaultThumbnail.png"   # 项目无缩略图时用的兜底图
 _DEFAULT_THUMB_PM = None      # 懒加载缓存，避免每次重绘都读盘
 
 
 def default_thumb_pixmap():
-    """读一次默认缩略图并缓存；文件不存在/损坏则返回 None"""
+    """读默认缩略图并缓存。先找 exe 旁边的覆盖图，再找打包内置的；都没有返回 None"""
     global _DEFAULT_THUMB_PM
     if _DEFAULT_THUMB_PM is None:
-        pm = QPixmap(str(DEFAULT_THUMB_PATH)) if DEFAULT_THUMB_PATH.exists() else QPixmap()
+        # 优先级：exe 所在目录(用户可替换) > 打包内置(_MEIPASS)
+        candidates = [BOX_ROOT / "DefaultThumbnail.png", _MEI / "DefaultThumbnail.png"]
+        pm = QPixmap()
+        for c in candidates:
+            if c.exists():
+                pm = QPixmap(str(c))
+                if not pm.isNull():
+                    break
         _DEFAULT_THUMB_PM = pm if not pm.isNull() else False   # False = 已确认没有
     return _DEFAULT_THUMB_PM if _DEFAULT_THUMB_PM else None
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 PRUNE_DIRS = {".git", "node_modules", "$RECYCLE.BIN", "System Volume Information"}
 
+_APP_ICON = None      # 懒加载缓存
+
+def app_icon():
+    """程序图标（窗口标题栏/任务栏）。多候选兜底，覆盖源码与打包两种形态：
+    项目根(BOX_ROOT=源码根/exe旁) > 打包内置(_MEIPASS) > UEMBox/app 旁 > UEMBox/ 旁。"""
+    global _APP_ICON
+    if _APP_ICON is None:
+        candidates = [
+            BOX_ROOT / "appicon.ico",
+            _MEI / "appicon.ico",
+            APP_DIR / "appicon.ico",
+            APP_DIR.parent / "appicon.ico",
+        ]
+        ic = QIcon()
+        for c in candidates:
+            if c.exists():
+                ic = QIcon(str(c))
+                break
+        _APP_ICON = ic
+    return _APP_ICON
+
+
 DEFAULT_CONFIG = {
-    "roots": [
-        {"path": "U:\\UE工程", "depth": 4},
-        {"path": "U:\\UE4", "depth": 4},
-    ],
+    # 不预置任何个人盘符/路径：由使用者在界面「扫描路径」里自行添加
+    "roots": [],
     "title": "虚幻项目管理器",   # 窗口/标题栏显示名，想改名字直接改这里（写什么显示什么）
     "sort_key": "时间",         # 上次使用的排序字段：时间/大小/名称/版本
     "sort_asc": False,          # 上次使用的排序方向：False=降序 True=升序
@@ -144,6 +179,35 @@ def prune_cache(cache: dict) -> None:
     for p in list(cache):
         if not Path(p).exists():
             del cache[p]
+
+
+# -------------------------------------------------- 上次扫描快照 ----
+# 整份工程信息（名称/引擎/空项目/上次打开/缩略图/大小）的落盘镜像。
+# 启动时先读它秒显（已排序），后台再静默刷新——避免开屏空白/未排序干等几十秒。
+LAST_SCAN_PATH = BOX_ROOT / "lastscan.json"
+
+
+def save_last_scan(projects: dict) -> None:
+    try:
+        tmp = LAST_SCAN_PATH.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(list(projects.values()), f, ensure_ascii=False)
+        os.replace(tmp, LAST_SCAN_PATH)      # 原子替换，避免写一半损坏
+    except Exception as e:
+        print("上次扫描结果保存失败:", e)
+
+
+def load_last_scan() -> dict:
+    try:
+        if LAST_SCAN_PATH.exists():
+            with open(LAST_SCAN_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return {it["path"]: it for it in data
+                        if isinstance(it, dict) and "path" in it}
+    except Exception:
+        pass
+    return {}
 
 
 # ---------------------------------------------------------------- 工具 ----
@@ -270,7 +334,7 @@ class ScanWorker(QThread):
     size_updated = pyqtSignal(str, "qint64", float)   # 路径, 大小, 统计时间
     # ★ 大小必须用 qint64：默认 int 是 32 位 C++ int，项目超过 2GB 直接溢出成负数
     #   （曾导致大项目每次扫描都重测 + 显示 0 MB）
-    scan_finished = pyqtSignal(int, int)         # 发现数, 本次实际补算数
+    scan_finished = pyqtSignal(list, int)         # 发现到的工程路径列表, 本次实际补算数
 
     def __init__(self, roots, alias, covers, cache):
         super().__init__()
@@ -313,7 +377,7 @@ class ScanWorker(QThread):
             self.size_updated.emit(str(up), size, ts)
             measured += 1
             self.msleep(SIZE_REST_MS)   # 项目之间歇口气，别把硬盘打满
-        self.scan_finished.emit(len(uprojects), measured)
+        self.scan_finished.emit(uprojects, measured)
 
     @staticmethod
     def _stale(up: Path, c: dict) -> bool:
@@ -376,8 +440,15 @@ class SizeWorker(QThread):
 
 
 # ------------------------------------------------------------- 卡片图标 ----
+_CARD_PM_CACHE: dict = {}      # (thumb_path, 尺寸, 引擎角标) -> 绘制好的 QPixmap
+_CARD_PM_CACHE_MAX = 600       # 上限，超出整体清空（缩略图缩放后很小，正常远不到）
+
 def make_card_pixmap(thumb_path: str | None, engine: str) -> QPixmap:
     """200x130 缩略图 + 右上角引擎版本角标（卡片与横版列表共用）"""
+    key = (thumb_path, CARD_W, CARD_H, engine)
+    cached = _CARD_PM_CACHE.get(key)
+    if cached is not None and not cached.isNull():
+        return cached                # ★ 命中缓存：省掉读盘+缩放+重绘
     pm = QPixmap(CARD_W, CARD_H)
     pm.fill(QColor(45, 45, 48))
     p = QPainter(pm)
@@ -414,6 +485,9 @@ def make_card_pixmap(thumb_path: str | None, engine: str) -> QPixmap:
     p.setPen(QColor(255, 255, 255))
     p.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
     p.end()
+    if len(_CARD_PM_CACHE) >= _CARD_PM_CACHE_MAX:
+        _CARD_PM_CACHE.clear()
+    _CARD_PM_CACHE[key] = pm
     return pm
 
 
@@ -460,7 +534,8 @@ class LogWindow(QDialog):
 
 class LogStatusBar(QStatusBar):
     """底部状态栏：
-       - 左半区显示运行消息，单击弹「运行日志」窗口（可叉掉）
+       - 左侧一个「日志」按钮，点击弹「运行日志」窗口（不再整区点击触发）
+       - 中间显示运行消息
        - 右端放一个永久部件，用来显示工程总数
     """
     def __init__(self, parent=None):
@@ -468,6 +543,18 @@ class LogStatusBar(QStatusBar):
         self._history = []
         self._log = None
         self._right = None
+
+        # 左侧显式按钮：只有点它才弹日志窗口，避免误触整条状态栏
+        self.log_btn = QPushButton("日志")
+        self.log_btn.setToolTip("查看运行日志")
+        self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_btn.setStyleSheet(
+            "QPushButton{color:#5a5d66;border:1px solid #c8cbd2;border-radius:3px;"
+            "padding:0 8px;background:#ffffff;}"
+            "QPushButton:hover{background:#eef0f4;color:#2a2d35;}"
+        )
+        self.log_btn.clicked.connect(self.open_log)
+        # 按钮在 set_right_widget() 里同计数一起加到右侧永久区（见下）
 
     def showMessage(self, message, timeout=0):
         msg = str(message)
@@ -477,14 +564,8 @@ class LogStatusBar(QStatusBar):
 
     def set_right_widget(self, w):
         self._right = w
-        self.addPermanentWidget(w)
-
-    def mousePressEvent(self, e):
-        # 点右端计数部件不触发；点其它区域（即左侧日志区）打开日志窗口
-        if self._right and self._right.geometry().contains(e.pos()):
-            super().mousePressEvent(e)
-            return
-        self.open_log()
+        self.addPermanentWidget(w)            # 工程计数（最右）
+        self.addPermanentWidget(self.log_btn) # 日志按钮（计数左边，右侧永久区不会被长消息挤掉）
 
     def open_log(self):
         if self._log is None:
@@ -501,7 +582,9 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.cfg = load_config()
-        self.projects = {}          # path -> info
+        # 开屏先用上次扫描快照填充：瞬时显示全部工程（已排序、带大小），
+        # 后台扫描再静默刷新。首次使用（无快照）返回 {}，行为与原来一致。
+        self.projects = load_last_scan()          # path -> info
         self.worker = None
         self._size_worker = None
         self.cache = load_cache()   # 项目信息记忆库（大小等），避免重复全盘统计
@@ -645,7 +728,7 @@ class MainWindow(QMainWindow):
         self.count_label = QLabel("")
         self.count_label.setStyleSheet("color:#5a5d66; padding:0 4px;")
         self.status.set_right_widget(self.count_label)
-        self.status.showMessage("就绪 —— 点击「扫描」开始查找工程（点底部左侧可看运行日志）")
+        self.status.showMessage("就绪 —— 点击「扫描」开始查找工程（点底部「日志」按钮看运行日志）")
 
         self.on_root_changed(self.root_combo.currentIndex())   # 同步深度框（默认「全部路径」禁用）
         self._rebuild_versions()
@@ -657,9 +740,10 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.worker.wait(1000)
         save_config(self.cfg)
-        self.projects.clear()
+        # ★ 不清空 self.projects：保留开屏快照，先立刻显示（已排序），后台扫描增量刷新。
+        #   手动点「扫描」也沿用此逻辑——旧结果一直可见，直到被刷新/剔除。
         self._update_count()
-        self.populate()
+        self.populate()          # 立刻把现有（来自快照）工程渲染出来
         roots = list(self.cfg["roots"])
         self.worker = ScanWorker(roots,
                                  self.cfg.get("alias", {}), self.cfg.get("covers", {}),
@@ -672,11 +756,18 @@ class MainWindow(QMainWindow):
                                 "已知项目直接用缓存，只有新项目/有变动的才重算大小")
 
     def on_project(self, info: dict):
-        """发现阶段：增量插入，不全量重建（防大量项目卡死）"""
-        if info["path"] in self.projects:
-            return
-        self.projects[info["path"]] = info
-        self._append_item(info)
+        """发现阶段：增量插入，不全量重建（防大量项目卡死）。
+        工程已在快照里 → 原地刷新信息（大小优先保留已统计值，等重测再覆盖）；
+        新工程 → 追加到末尾。最终排序在 on_scan_done 统一做。"""
+        existing = self.projects.get(info["path"])
+        if existing:
+            if existing.get("size") is not None and info["size"] is None:
+                info["size"] = existing["size"]
+            self.projects[info["path"]] = info
+            self._update_single(info["path"])
+        else:
+            self.projects[info["path"]] = info
+            self._append_item(info)
         self._update_count()
         self.status.showMessage(f"正在扫描……已发现 {len(self.projects)} 个工程，"
                                 "大小随后逐个统计")
@@ -687,7 +778,7 @@ class MainWindow(QMainWindow):
 
     def _append_item(self, info: dict):
         """把单个项目追加到两个视图末尾（发现阶段不做排序，扫描完成后统一排）"""
-        if not self._passes_path(info["path"]):     # 当前只显示某条路径时，跳过其它路径
+        if not self._passes_filters(info):     # 当前只显示某版本/某路径/含关键词时，跳过不匹配的
             return
         pinned = set(self.cfg.get("pinned", []))
         p = info["path"]
@@ -744,11 +835,17 @@ class MainWindow(QMainWindow):
                 t.setForeground(3, color)
                 break
 
-    def on_scan_done(self, n: int, measured: int):
+    def on_scan_done(self, found_paths, measured: int):
+        # 剔除磁盘上已删除的工程（扫描中仍在快照里，到此统一清掉）
+        found_set = {str(p) for p in found_paths}
+        for p in list(self.projects):
+            if p not in found_set:
+                self.projects.pop(p, None)
         prune_cache(self.cache)
         save_cache(self.cache)
-        self.populate()          # 扫描完统一排序（此时才全量重建一次）
-        self._rebuild_versions()
+        save_last_scan(self.projects)     # ★ 落盘本次完整结果，下次开屏秒显
+        self._rebuild_versions()   # 先重建版本下拉并保留用户已选版本
+        self.populate()          # 再渲染，保证下拉选中项与实际列表一致
         self._update_count()     # 右下角总数最终同步
         if measured:
             self.status.showMessage(
@@ -796,15 +893,22 @@ class MainWindow(QMainWindow):
             return True
         return os.path.normcase(os.path.normpath(path)).startswith(pref)
 
-    def _filtered(self):
+    def _passes_filters(self, info: dict) -> bool:
+        """单条工程是否通过当前「版本 + 搜索 + 路径」三重过滤（增量追加与全量渲染共用）。"""
         kw = self.search_edit.text().strip().lower()
         ver = self.ver_combo.currentText() if self.ver_combo.count() else "全部版本"
+        if ver != "全部版本" and info["engine"] != ver:
+            return False
+        if kw and kw not in info["name"].lower() and kw not in Path(info["path"]).stem.lower():
+            return False
+        if not self._passes_path(info["path"]):
+            return False
+        return True
+
+    def _filtered(self):
         pinned = set(self.cfg.get("pinned", []))
 
-        items = [i for i in self.projects.values()
-                 if (ver == "全部版本" or i["engine"] == ver)
-                 and (not kw or kw in i["name"].lower() or kw in Path(i["path"]).stem.lower())
-                 and self._passes_path(i["path"])]
+        items = [i for i in self.projects.values() if self._passes_filters(i)]
         # 先按字段 + 升降序排
         items.sort(key=self._sort_value, reverse=not self.sort_asc)
         # 再稳定地把置顶项提到最前（不受升降序影响）
@@ -836,34 +940,28 @@ class MainWindow(QMainWindow):
     def populate(self):
         pinned = set(self.cfg.get("pinned", []))
         items = self._filtered()
-
-        # ---- 卡片视图：每个项目一个带边框的框，信息分行排版 ----
         self.list.clear()
-        for info in items:
-            card = self._make_card(info, info["path"] in pinned)
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, info["path"])
-            item.setSizeHint(card.sizeHint())
-            item.setToolTip(info["path"])
-            self.list.addItem(item)
-            self.list.setItemWidget(item, card)
-
-        # ---- 横版明细视图 ----
         self.tree.clear()
-        for info in items:
-            it = QTreeWidgetItem()
-            it.setIcon(0, make_card_icon(info.get("thumb"), info["engine"]))
-            it.setText(0, ("📌 " if info["path"] in pinned else "") + info["name"])
-            it.setText(1, info["engine"])
-            it.setText(2, info.get("last_open") or "—")
-            it.setText(3, self._size_cell(info)[0])
-            it.setForeground(3, self._size_cell(info)[1])
-            it.setText(4, info["path"])
-            it.setData(0, Qt.ItemDataRole.UserRole, info["path"])
-            # 横版每行所有列悬停都显示完整路径
-            for col in range(5):
-                it.setToolTip(col, info["path"])
-            self.tree.addTopLevelItem(it)
+        # ★ 分批渲染：每批 ~30 个，批间让出事件循环，避免几百个自定义卡片一次性
+        #   同步构建阻塞主线程导致开屏冻结。代次(_pop_gen)保护：任何重新 populate
+        #   （搜索/排序/再次扫描）会使旧批次失效，不会往新列表里塞旧数据。
+        self._pop_gen = getattr(self, "_pop_gen", 0) + 1
+        self._pop_batch = items
+        self._pop_pinned = pinned
+        self._pop_i = 0
+        self._populate_step(self._pop_gen)
+
+    def _populate_step(self, gen: int):
+        if gen != self._pop_gen:
+            return                      # 已被新的 populate 取代，放弃本批
+        items = self._pop_batch
+        n = len(items)
+        end = min(self._pop_i + 30, n)
+        for info in items[self._pop_i:end]:
+            self._append_item(info)
+        self._pop_i = end
+        if self._pop_i < n:
+            QTimer.singleShot(0, lambda: self._populate_step(gen))
 
     def _make_card(self, info: dict, pinned: bool) -> QFrame:
         """单个项目卡片：缩略图 + 名称 + 格式化信息行，外面套一个圆角边框"""
@@ -917,12 +1015,16 @@ class MainWindow(QMainWindow):
         self.populate()
 
     def _rebuild_versions(self):
+        # 先记住用户当前选中的版本，重建后尽量保留（该版本已无工程才回落「全部版本」）
+        prev = self.ver_combo.currentText()
         self.ver_combo.blockSignals(True)
         self.ver_combo.clear()
         vers = sorted({i["engine"] for i in self.projects.values()},
                       key=lambda v: (v == "N/A", v))
         self.ver_combo.addItem("全部版本")
         self.ver_combo.addItems(vers)
+        idx = self.ver_combo.findText(prev)
+        self.ver_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.ver_combo.blockSignals(False)
 
     # ------------------------------------------------ 扫描路径管理 ----
@@ -1181,7 +1283,9 @@ def QPushButton_tool(text: str):
 
 def main():
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())    # 标题栏/任务栏图标（自动继承给所有窗口）
     app.setStyle("Fusion")
+    QApplication.setWheelScrollLines(1)   # 滚轮一次只滚一行（默认 3 行，太快）
     # 浅色主题微调，贴近参考图
     from PyQt6.QtGui import QPalette
     pal = app.palette()
